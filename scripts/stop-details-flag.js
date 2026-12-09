@@ -2,7 +2,7 @@
 // @name         TransPoster – תמרור 505
 // @namespace    transposter.urban-digital.co.il
 // @version      1.0.0
-// @description  מוסיף לדף פרטי תחנה טאב "תמרור 505": דגל התחנה לפי טאב הקווים, עברית ושפה שנייה זו לצד זו, עם הפקת ראש תחנה ומדבקות שורה
+// @description  מוסיף לדף פרטי תחנה טאב "תמרור 505": דגל התחנה לפי נתוני ההפקה, עברית ושפה שנייה זו לצד זו, עם הפקת ראש תחנה ומדבקות שורה
 // @match        https://transposter.urban-digital.co.il/Stops/Details/*
 // @include      /^https?:\/\/localhost(:\d+)?\/Stops\/Details\/\d+/
 // @run-at       document-idle
@@ -10,18 +10,9 @@
 // ==/UserScript==
 
 /*
- * This script is NOT part of TransPoster. It rides on top of the stop details page and uses
- * only endpoints the page itself already calls:
- *
- *   GET  /Stops/Routes/{id}     the routes list behind the "קווים" tab
- *   GET  /Stops/Translation     the stop name in Arabic and English
- *   POST /flag-builder/produce  the flag producer (shared/flag-produce.js)
- *
- * Nothing is written back to the application.
- *
- * The destination rules below mirror the server's FlagRules / FlagRouteRules: drop-only
- * outranks students, which outranks seasonal; a captioned line gives up its sub-destination,
- * a seasonal one gives up only that.
+ * /ProductionData/Flag returns the same lines as flag production, including separate
+ * pickup and drop-only visits. Each platform has its own flag and stop ID.
+ * Display supplies the printed captions; the raw destination is kept for the row editor.
  */
 
 (function () {
@@ -34,8 +25,7 @@
     const STYLE_ID = 'tp505-styles';
 
     const URLS = {
-        routes: id => `/Stops/Routes/${id}`,
-        translation: name => `/Stops/Translation?stopName=${encodeURIComponent(name)}`,
+        flag: id => `/ProductionData/Flag?id=${id}`,
         busIcon: '/areas/flag-builder/images/stop-head-bus.svg',
 
         // The GTFS explorer's table endpoint, the one generic reader the application offers
@@ -49,18 +39,9 @@
         specialIcon: symbol => `/Flag/SpecialIcons/${symbol}.jpg`,
     };
 
-    // Mirrors LineAppColors. The exclusivity colour is what tells a line apart - plus, for this
-    // tab, a row the routes table paints yellow (IsSeasonal), which is the seasonal feed.
-    const COLORS = {
-        STUDENTS: 'תלמידים',
-        SEA: 'ים',
-        NIGHT: 'לילה',
-    };
-
-    // The one special symbol a line's own data can call for (FlagDataCoreProcessor). Its file is
-    // named by the symbol, and its wording comes from FlagBuilder:SpecialSymbols in the
-    // application's settings - where, as it happens, both read "לילה".
-    const NIGHT_SYMBOL = 'night';
+    // Numeric FlagLineServiceType values on the flag production payload.
+    const DROP_ONLY = 2;
+    const STUDENTS = 4;
 
     const TEXT = {
         tabTitle: 'תמרור 505',
@@ -70,13 +51,12 @@
         producing: 'מפיק…',
         edit: 'שנה והפק',
         editTitle: 'פותח את בנאי הדגל בטאב חדש, מלא מראש בנתוני התחנה. שינוי שם לא נשמר לתיק התחנה.',
-        noPlatform: 'ללא רציף',
+        noFlags: 'לא הוגדרו רציפים לתחנה הזו.',
         platformLabel: 'רציף',
         noRoutes: 'אין קווים בתחנה הזו, ולכן אין דגל להציג.',
         noRoutesForPlatform: 'אין קווים ברציף שנבחר.',
         missingTranslation: 'אין תרגום',
-        stopCodeNotFound: 'לא הצלחתי לקרוא את מקט התחנה מהדף, ולכן אי אפשר להפיק ראש תחנה.',
-        loadFailed: 'טעינת רשימת הקווים נכשלה',
+        loadFailed: 'טעינת נתוני הדגל נכשלה',
         produceFailed: 'ההפקה נכשלה',
         trying: span => `מנסה גובה ${span}…`,
         rowSpan: span => (span === 1 ? 'שורה אחת' : `${span} שורות`),
@@ -190,40 +170,14 @@
 
     const alertBox = (kind, text) => tpCreate('div', `alert alert-${kind} py-2`, text);
 
-    /**
-     * A field of a JSON response by name, whichever case the endpoint spelled it in. The stop
-     * page's own endpoints disagree: /Stops/Routes goes through JsonDefaultContract, which
-     * pins PropertyNamingPolicy to null and keeps PascalCase, while /Stops/Translation uses
-     * the controller's plain Json() and comes back camelCase. Reading by one spelling yields
-     * undefined against the other - silently, which is how the stop head lost its translation.
-     */
-    function field(source, name) {
-        const key = Object.keys(source ?? {}).find(k => k.toLowerCase() === name.toLowerCase());
+    let agencyNamesPromise;
 
-        return key === undefined ? undefined : source[key];
-    }
-
-    const normalizeName = name => (name ?? '').trim().toLowerCase();
-
-    /**
-     * The operators' numbers, keyed by the name a route names them with. The routes endpoint
-     * gives a line's operator as a name only, and an icon file is named by the number - so the
-     * numbers are read once from the GTFS explorer's table endpoint, asked the way its own grid
-     * asks it: form encoded, with DataTables' bracket parameter names, which is the wire format
-     * its [FromForm] binder was built for.
-     *
-     * Read once per page. The table is a few dozen rows and does not change under us, and a
-     * failure leaves an empty map - every strip then shows its operator's name without an icon.
-     */
-    let agencyIdsPromise = null;
-
-    const agencyIds = () => (agencyIdsPromise ??= loadAgencyIds().catch(error => {
-        console.warn('[TransPoster]', 'רשימת המפעילים לא נטענה, האייקונים לא יוצגו', error);
-
+    const agencyNames = () => (agencyNamesPromise ??= loadAgencyNames().catch(error => {
+        console.warn('[TransPoster]', 'שמות המפעילים לא נטענו', error);
         return new Map();
     }));
 
-    async function loadAgencyIds() {
+    async function loadAgencyNames() {
         const params = new URLSearchParams();
 
         params.set('draw', '1');
@@ -253,9 +207,8 @@
             throw new Error(String(response.status));
         }
 
-        const rows = field(await response.json(), 'data') ?? [];
-
-        return new Map(rows.map(row => [normalizeName(field(row, 'Name')), field(row, 'Id')]));
+        const { data } = await response.json();
+        return new Map(data.map(row => [row.Id, row.Name]));
     }
 
     async function getJson(url) {
@@ -267,31 +220,6 @@
 
         return response.json();
     }
-
-    // ------------------------------------------------------------------ reading the page
-
-    /**
-     * The stop as the page shows it. The id is in the address; the name and the code are read
-     * off the details card, where they are its first two items - and the code is the one that
-     * is all digits, which is what tells the two apart if the card ever grows a field.
-     */
-    function readStop() {
-        const id = Number(location.pathname.split('/').filter(Boolean).pop());
-
-        const values = [...document.querySelectorAll('.stop-details .details-item')]
-            .map(item => item.querySelector('span:last-child')?.textContent?.trim() ?? '');
-
-        return {
-            id: Number.isInteger(id) ? id : null,
-            name: values[0] ?? '',
-            code: values.slice(1).find(value => /^\d{1,7}$/.test(value)) ?? null,
-        };
-    }
-
-    /** The flag's secondary language, as the settings card has it. Lang: 0 Arabic, 1 English. */
-    const readSecondaryLang = () => (document.getElementById('flag-secondary-lang')?.value === '0' ? 'ar' : 'en');
-
-    // ------------------------------------------------------------------ flag derivation
 
     /** Mirrors StopDescHelper.GetAddressPart. */
     function getAddressPart(description, part) {
@@ -336,115 +264,44 @@
         return match[2] ? num + (match[2].codePointAt(0) - 0x05d0 + 1) / 10 : num;
     }
 
-    /** Mirrors FlagRouteRules.SplitHeadsign: the headsign is "destination_refinement". */
-    function splitHeadsign(headsign) {
-        const value = (headsign ?? '').trim();
-
-        if (!value) {
-            return { dest: '', subDest: '' };
-        }
-
-        const parts = value.split('_');
-
-        return { dest: parts[0], subDest: parts.length > 1 ? parts[parts.length - 1] : '' };
-    }
-
-    /**
-     * The numeric value of an enum field. The routes endpoint writes enums through
-     * EnumValueNameConverter, which spells them {Name, Value} rather than as a number - and a
-     * bitwise test against that object silently yields NaN, which read as "no pickup" and put
-     * every line in the station on one "הורדה בלבד" strip. A plain number is still accepted,
-     * so dropping the converter would not break this again.
-     */
-    const enumValue = value => (value !== null && typeof value === 'object' ? value.Value : value);
-
-    /**
-     * What a line is, in the vocabulary the builder's destination modes use. The precedence is
-     * the captions': drop-only, then students, then seasonal.
-     */
+    // The builder needs the mode so an edited strip keeps the same field locks.
     function destModeOf(route) {
-        // StopType is a flags enum - Pickup 1, Drop 2, PickupAndDrop 3. A stop the line does
-        // not pick up at is what makes it drop-only, exactly as the flag derivation decides it.
-        if (!(enumValue(route.StopType) & 1)) {
+        if (route.serviceType === DROP_ONLY) {
             return 'drop';
         }
-
-        if (route.Color === COLORS.STUDENTS) {
+        if (route.serviceType === STUDENTS) {
             return 'limited';
         }
-
-        if (route.Color === COLORS.SEA || route.IsSeasonal) {
-            return 'seasonal';
-        }
-
-        return 'reg';
+        return route.color === 'ים' ? 'seasonal' : 'reg';
     }
 
     /** Regular lines first, then limited frequency, then drop-only. */
     const bucketOf = mode => (mode === 'drop' ? 2 : mode === 'limited' ? 1 : 0);
 
-    /**
-     * What the strip's symbol square shows, mirroring WorkAuditRules.SymbolKey and the cell the
-     * flag builder picks: a special symbol outranks the operator's logo. A night line therefore
-     * shares a strip with another operator's night line, and never with that same operator's
-     * daytime line - the square is what the strip is told apart by, and the square is the same.
-     *
-     * The key is tagged rather than bare, so that a symbol's name can never collide with an
-     * operator's - the same reason the server tags its own.
-     */
     function squareOf(route) {
-        return route.Color === COLORS.NIGHT
-            ? { key: `symbol:${NIGHT_SYMBOL}`, label: COLORS.NIGHT, icon: URLS.specialIcon(NIGHT_SYMBOL) }
-            : { key: `agency:${route.AgencyName ?? ''}`, label: route.AgencyName ?? '', agency: route.AgencyName };
-    }
-
-    /**
-     * Mirrors resolveDestMode in the builder: a special mode is wording written into the
-     * destination line. A captioned line says only its caption; a seasonal one keeps its
-     * destination and gives up its sub-destination.
-     */
-    function resolveDest(lang, mode, parts) {
-        const words = TpFlagKeywords[lang];
-
-        switch (mode) {
-            case 'drop':
-                return { dest: words.dropOnly, subDest: '' };
-
-            case 'limited':
-                return { dest: words.limitedFrequency, subDest: '' };
-
-            case 'seasonal':
-                return { dest: parts.dest, subDest: words.seasonal };
-
-            default:
-                return parts;
+        const symbol = route.display.symbol;
+        if (symbol) {
+            return { key: `symbol:${symbol}`, label: symbol === 'night' ? 'לילה' : symbol, icon: URLS.specialIcon(symbol) };
         }
+
+        return { key: `agency:${route.agency ?? ''}`, agency: route.agency };
     }
 
-    /**
-     * The strips of the flag: lines that print the same destination and sub-destination are one
-     * strip, listed by their line numbers. Groups run in caption order, and within a group by
-     * the lowest line number in it.
-     */
-    function buildStrips(routes, secondaryLang) {
+    function destinationParts(line, languageField) {
+        return { dest: line.dest?.[languageField] ?? '', subDest: line.subDest?.[languageField] ?? '' };
+    }
+
+    // The server has already chosen the lines. Combine their numbers only when they
+    // belong on the same printed strip; drop-only and ordinary service stay distinct.
+    function buildStrips(routes) {
         const strips = new Map();
 
         for (const route of routes) {
             const mode = destModeOf(route);
 
-            const secondHeadsign = secondaryLang === 'ar' ? route.HeadsignArabic : route.HeadsignEnglish;
-
-            const raw = { hebrew: splitHeadsign(route.Headsign), secondary: splitHeadsign(secondHeadsign) };
-
-            const hebrew = resolveDest('he', mode, raw.hebrew);
-            const secondary = resolveDest(secondaryLang, mode, raw.secondary);
-
-            // Grouped on what the strip shows, the way the audit card groups its strips
-            // (WorkAuditRules.GroupStrips): the Hebrew panel's text AND the symbol square. Two
-            // operators to one destination are two strips on the flag, because each carries its
-            // own logo in that square.
+            const hebrew = destinationParts(route.display, 'hebrew');
             const square = squareOf(route);
-            const key = `${bucketOf(mode)}|${hebrew.dest}|${hebrew.subDest}|${square.key}`;
+            const key = JSON.stringify([bucketOf(mode), hebrew.dest, hebrew.subDest, square.key]);
 
             let strip = strips.get(key);
 
@@ -455,11 +312,13 @@
                 // destination underneath. On a captioned strip the lines grouped together can
                 // have had different destinations, and the first one stands for them - it is a
                 // starting point for someone about to edit it, not a statement about the group.
+                const raw = { hebrew: destinationParts(route, 'hebrew'), secondary: destinationParts(route, 'translation') };
+                const secondary = destinationParts(route.display, 'translation');
                 strip = { bucket: bucketOf(mode), mode, square, hebrew, secondary, raw, routes: [] };
                 strips.set(key, strip);
             }
 
-            strip.routes.push(route.RouteName);
+            strip.routes.push(route.routeNum);
         }
 
         for (const strip of strips.values()) {
@@ -557,138 +416,86 @@
         button.addEventListener('shown.bs.tab', () => load(pane), { once: true });
     }
 
-    async function load(pane) {
-        pane.textContent = TEXT.loading;
+    function load(pane) {
+        // The signage tab lists the actual sub-stop IDs, including custom platforms.
+        // A single stop has no platform tabs and uses the ID from the details page.
+        const tabs = document.querySelector('#signage #myTab');
+        const content = tpCreate('div');
 
-        const stop = readStop();
-        const secondaryLang = readSecondaryLang();
+        function selectFlag(id) {
+            // A slow response for the previous selection can only update its detached panel.
+            const panel = tpCreate('div');
+            content.replaceChildren(panel);
+            showFlag(panel, id, Boolean(tabs));
+        }
 
-        let routes;
-        let translation;
+        if (tabs) {
+            const platforms = [...tabs.querySelectorAll('button[id]')].map(button => ({
+                id: /^tab-(\d+)-btn$/.exec(button.id)?.[1],
+                name: extractPlatform(button.textContent),
+            })).filter(platform => platform.id)
+                .sort((a, b) => (a.name ?? '').localeCompare(b.name ?? '', 'he', { numeric: true }));
+
+            if (!platforms.length) {
+                pane.appendChild(alertBox('secondary', TEXT.noFlags));
+                return;
+            }
+            pane.appendChild(platformBar(platforms, selectFlag));
+            pane.appendChild(content);
+            selectFlag(platforms[0].id);
+        } else {
+            pane.appendChild(content);
+            selectFlag(location.pathname.split('/').filter(Boolean).pop());
+        }
+    }
+
+    async function showFlag(panel, id, isPlatform) {
+        panel.textContent = TEXT.loading;
 
         try {
-            [routes, translation] = await Promise.all([
-                getJson(URLS.routes(stop.id)),
-                getJson(URLS.translation(stop.name)).catch(() => ({})),
-            ]);
+            const flag = await getJson(URLS.flag(id));
+            if (!flag.routes.length) {
+                panel.replaceChildren(alertBox('secondary', isPlatform ? TEXT.noRoutesForPlatform : TEXT.noRoutes));
+                return;
+            }
+
+            const state = {
+                stop: { code: String(flag.stopCode), name: flag.stopName.hebrew },
+                platform: flag.platform,
+                secondaryLang: flag.secondaryLanguage,
+                secondaryName: flag.stopName.translation ?? '',
+            };
+            const problems = tpCreate('div');
+            const scroll = tpCreate('div', 'tp505-scroll');
+            const board = tpCreate('div', 'tp505-flag');
+            scroll.appendChild(board);
+            panel.replaceChildren(problems, scroll);
+
+            appendHeadRow(board, state, problems);
+            for (const strip of buildStrips(flag.routes)) {
+                appendStripRow(board, state, strip, problems);
+            }
         } catch (error) {
-            pane.textContent = '';
-            pane.appendChild(alertBox('danger', `${TEXT.loadFailed}: ${error.message}`));
-
-            return;
-        }
-
-        render({
-            pane,
-            stop,
-            secondaryLang,
-            routes,
-            secondaryName: field(translation, secondaryLang === 'ar' ? 'ArabicName' : 'EnglishName') ?? '',
-
-            // A string is one platform, '' being the lines that belong to no platform of their
-            // own. null means nothing has been chosen yet: the first render settles it, either
-            // on the first platform or - at a stop that has none - on the stop itself.
-            platform: null,
-        });
-    }
-
-    /** The platforms the routes name, ordered the way platform numbers order. */
-    function platformsOf(routes) {
-        return distinct(routes.map(route => extractPlatform(route.SubStopName)).filter(Boolean))
-            .sort((a, b) => (parseInt(a, 10) || 0) - (parseInt(b, 10) || 0) || a.localeCompare(b));
-    }
-
-    function render(state) {
-        const { pane, stop } = state;
-
-        pane.textContent = '';
-
-        if (state.routes.length === 0) {
-            pane.appendChild(alertBox('secondary', TEXT.noRoutes));
-
-            return;
-        }
-
-        const platforms = platformsOf(state.routes);
-
-        // Each platform of a stop carries a flag of its own, so there is no flag of the whole
-        // stop to fall back on: the first platform is what the tab opens on
-        state.platform ??= platforms[0] ?? null;
-
-        if (platforms.length > 0) {
-            pane.appendChild(platformBar(state, platforms));
-        }
-
-        const routes = state.platform === null
-            ? state.routes
-            : state.routes.filter(route => (extractPlatform(route.SubStopName) ?? '') === state.platform);
-
-        // A stop the page does not name a code for stays named so for as long as the tab is
-        // open - it is the reason the head button is dead, and outlives any one click
-        if (!stop.code) {
-            pane.appendChild(alertBox('warning', TEXT.stopCodeNotFound));
-        }
-
-        // Whatever a click has to say - a failed production, a strip that would not fit - is
-        // said here, above the flag, and cleared when the next click starts
-        const problems = tpCreate('div');
-        pane.appendChild(problems);
-
-        if (routes.length === 0) {
-            pane.appendChild(alertBox('secondary', TEXT.noRoutesForPlatform));
-
-            return;
-        }
-
-        const scroll = tpCreate('div', 'tp505-scroll');
-        const flag = tpCreate('div', 'tp505-flag');
-        scroll.appendChild(flag);
-        pane.appendChild(scroll);
-
-        appendHeadRow(flag, state, problems);
-
-        for (const strip of buildStrips(routes, state.secondaryLang)) {
-            appendStripRow(flag, state, strip, problems);
+            panel.replaceChildren(alertBox('danger', `${TEXT.loadFailed}: ${error.message}`));
         }
     }
 
-    function platformBar(state, platforms) {
+    function platformBar(platforms, selectFlag) {
         const bar = tpCreate('div', 'tp505-bar');
-
         const select = tpCreate('select', 'form-select form-select-sm w-auto');
         select.id = 'tp505-platform';
 
-        // The option's value is its index into this list, so a platform can be named anything
-        // without colliding with the one entry that is not a platform
-        const choices = platforms.map(platform => ({
-            value: platform,
-            text: `${TEXT.platformLabel} ${platform}`,
-        }));
-
-        // A line the stop never assigned to a platform belongs to no flag here, which is a gap
-        // in the data rather than a line to drop - it gets a place of its own so it is seen
-        if (state.routes.some(route => !extractPlatform(route.SubStopName))) {
-            choices.push({ value: '', text: TEXT.noPlatform });
+        for (const platform of platforms) {
+            const option = tpCreate('option', null, `${TEXT.platformLabel} ${platform.name ?? platform.id}`);
+            option.value = platform.id;
+            select.appendChild(option);
         }
 
-        choices.forEach((choice, index) => {
-            const option = tpCreate('option', null, choice.text);
-            option.value = String(index);
-            select.appendChild(option);
-        });
-
-        select.selectedIndex = Math.max(0, choices.findIndex(choice => choice.value === state.platform));
-
-        select.addEventListener('change', () => {
-            state.platform = choices[Number(select.value)].value;
-            render(state);
-        });
+        select.addEventListener('change', () => selectFlag(select.value));
 
         const label = tpCreate('label', null, TEXT.platformLabel);
         label.htmlFor = select.id;
-
         bar.append(label, select);
-
         return bar;
     }
 
@@ -722,25 +529,17 @@
      */
     function appendSquareCell(flag, square) {
         return appendCell(flag, 'tp505-operator', cell => {
-            if (!square?.label) {
-                return;
-            }
-
-            cell.appendChild(tpCreate('span', 'tp505-operator-name', square.label));
-
             if (square.icon) {
+                cell.appendChild(tpCreate('span', 'tp505-operator-name', square.label));
                 prependIcon(cell, square.icon);
-
-                return;
+            } else if (square.agency != null) {
+                prependIcon(cell, URLS.operatorIcon(square.agency));
+                const label = tpCreate('span', 'tp505-operator-name', String(square.agency));
+                cell.appendChild(label);
+                agencyNames().then(names => {
+                    label.textContent = names.get(square.agency) ?? String(square.agency);
+                });
             }
-
-            agencyIds().then(ids => {
-                const id = ids.get(normalizeName(square.agency));
-
-                if (id !== undefined && cell.isConnected) {
-                    prependIcon(cell, URLS.operatorIcon(id));
-                }
-            });
         });
     }
 
@@ -818,8 +617,6 @@
                 return tpProduceHead(sides, `ראש-תחנה-${stop.code}.pdf`);
             }));
 
-            // The head can be changed even when the page gave up no code - the builder has a
-            // field for it, and typing it there is the point
             cell.append(button, editButton(() => ({
                 part: 'header',
                 secondaryLang: state.secondaryName ? secondaryLang : null,
