@@ -9,6 +9,12 @@
   ],
   "scripts": [
     {
+      "file": "show-version.js",
+      "title": "גרסת חבילת הסקריפטים בתחתית הדף",
+      "requires": ["version.js"],
+      "match": [".*"]
+    },
+    {
       "file": "stop-details-flag.js",
       "title": "תמרור 505 — דגל תחנה, עם הפקת ראש תחנה ומדבקות שורה",
       "requires": [
